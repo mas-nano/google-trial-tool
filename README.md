@@ -12,9 +12,9 @@
 |---|---|
 | **MuMu 模拟器** | 已启动，已登录 Google 账号，已绑定付款方式 |
 | **adb** | 在 PATH 中，或设置 `ADB_PATH` 环境变量 |
-| **frida** (host) | `pip install frida-tools`，版本 ≥ 16 |
-| **frida-server** (device) | 推送到设备 `/data/local/tmp/frida-server` 并赋予执行权限，**必须以 root 运行** |
-| **module.apk** (device) | BillingClient + BillingBridge，推送到 `/data/local/tmp/module.apk`（自己构建，见下节） |
+| **frida** (host) | `pip install frida==16.7.19 frida-tools==13.7.1`，**必须与设备端版本完全一致** |
+| **frida-server** (device) | [16.7.19 / android-arm64](https://github.com/frida/frida/releases/download/16.7.19/frida-server-16.7.19-android-arm64.xz)，推送到设备 `/data/local/tmp/frida-server` 并赋予执行权限，**必须以 root 运行** |
+| **module.apk** (device) | BillingClient + BillingBridge，推送到 `/data/local/tmp/module.apk`（仓库已附带，也可自己构建，见下节） |
 | **Google One** | 设备上已安装 (`com.google.android.apps.subscriptions.red`)，版本需含 arm64-v8a |
 
 ## 设备准备
@@ -23,8 +23,11 @@
 # 连接 MuMu（MuMu Pro 的端口不固定，先 adb devices 看实际端口）
 adb connect 127.0.0.1:16384
 
-# frida-server（从 https://github.com/frida/frida/releases 下载对应架构）
-adb push frida-server /data/local/tmp/frida-server
+# frida-server 16.7.19（MuMu 是 arm64-v8a；host 与 device 版本必须完全一致）
+# 全部版本与架构: https://github.com/frida/frida/releases/tag/16.7.19
+curl -LO https://github.com/frida/frida/releases/download/16.7.19/frida-server-16.7.19-android-arm64.xz
+xz -d frida-server-16.7.19-android-arm64.xz
+adb push frida-server-16.7.19-android-arm64 /data/local/tmp/frida-server
 adb shell "chmod 755 /data/local/tmp/frida-server"
 
 # 启动前必须有 root：MuMu Pro → 设置 → 其他 → 打开 ROOT，重启模拟器，然后
@@ -51,7 +54,7 @@ adb install -r com.google.android.apps.subscriptions.red_<版本>_minAPI28\(arm6
 
 ## module.apk 怎么来
 
-仓库里没有 `module.apk` 的原始二进制，它是**自己构建出来的**：frida 脚本用 `DexClassLoader` 从它里面加载类，所以它只需要是一个内含 `classes.dex` 的 zip，不需要安装、不需要签名。
+仓库里附带编译好的 `module.apk`（约 155 KB，由 `module-src/` 通过 `build-module-apk.sh` 生成），直接用即可；改了 `BillingBridge.java` 或要换 billing 版本时再重新构建。frida 脚本用 `DexClassLoader` 从它里面加载类，所以它只需要是一个内含 `classes.dex` 的 zip，不需要安装、不需要签名。
 
 它装了两样东西：
 

@@ -1,5 +1,4 @@
 .venv/
 
-# Binary inputs/outputs, not source
+# Downloaded binary, version in README
 frida-server
-module.apk
