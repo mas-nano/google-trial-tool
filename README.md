@@ -13,23 +13,75 @@
 | **MuMu 模拟器** | 已启动，已登录 Google 账号，已绑定付款方式 |
 | **adb** | 在 PATH 中，或设置 `ADB_PATH` 环境变量 |
 | **frida** (host) | `pip install frida-tools`，版本 ≥ 16 |
-| **frida-server** (device) | 推送到设备 `/data/local/tmp/frida-server` 并赋予执行权限 |
-| **module.apk** (device) | 包含 BillingClient 库的 APK，推送到 `/data/local/tmp/module.apk` |
-| **Google One** | 设备上已安装 (`com.google.android.apps.subscriptions.red`) |
+| **frida-server** (device) | 推送到设备 `/data/local/tmp/frida-server` 并赋予执行权限，**必须以 root 运行** |
+| **module.apk** (device) | BillingClient + BillingBridge，推送到 `/data/local/tmp/module.apk`（自己构建，见下节） |
+| **Google One** | 设备上已安装 (`com.google.android.apps.subscriptions.red`)，版本需含 arm64-v8a |
 
 ## 设备准备
 
 ```bash
-# 连接 MuMu
+# 连接 MuMu（MuMu Pro 的端口不固定，先 adb devices 看实际端口）
 adb connect 127.0.0.1:16384
 
-# 推送 frida-server（从 https://github.com/frida/frida/releases 下载对应架构）
+# frida-server（从 https://github.com/frida/frida/releases 下载对应架构）
 adb push frida-server /data/local/tmp/frida-server
 adb shell "chmod 755 /data/local/tmp/frida-server"
 
-# 推送 module.apk（包含 com.android.billingclient 的 APK）
+# 启动前必须有 root：MuMu Pro → 设置 → 其他 → 打开 ROOT，重启模拟器，然后
+adb root
+adb shell "setsid /data/local/tmp/frida-server -D >/data/local/tmp/fs.log 2>&1 &"
+
+# module.apk（见下节）
 adb push module.apk /data/local/tmp/module.apk
 ```
+
+没有 root 时 frida 会报 `need Gadget to attach on jailed Android`：MuMu 默认 `ro.debuggable=0`，`frida-server` 以 shell 身份跑无法 attach 其他进程。
+
+### Google One 怎么装
+
+MuMu 上的 Play 商店**装不了任何应用**：安装请求会被模拟器自己的 installer hook 拦掉，表现为
+`InstallerException: Status: 1010` / `failure_reason: "Session was abandoned"`。所以只能手动下载再 sideload：
+
+```bash
+adb install -r com.google.android.apps.subscriptions.red_<版本>_minAPI28\(arm64-v8a\)\(nodpi\).apk
+```
+
+选包时注意 ABI：MuMu 只报 `arm64-v8a`（没有 x86 native bridge），下到 `x86_64` 的包会报
+`INSTALL_FAILED_NO_MATCHING_ABIS: res=-113`。
+
+## module.apk 怎么来
+
+仓库里没有 `module.apk` 的原始二进制，它是**自己构建出来的**：frida 脚本用 `DexClassLoader` 从它里面加载类，所以它只需要是一个内含 `classes.dex` 的 zip，不需要安装、不需要签名。
+
+它装了两样东西：
+
+| 内容 | 作用 |
+|---|---|
+| `com.android.billingclient.*` | Play Billing 库（Google One 自己只带了 `Purchase`/`SkuDetails`，没有 `BillingClient`） |
+| `com.frida.module.BillingBridge` | 完整流程：连接 → 查询 → 选试用 → 拉起支付弹窗，源码在 `module-src/` |
+
+```bash
+./build-module-apk.sh          # -> ./module.apk (约 155 KB)
+./build-module-apk.sh 7.1.1    # 指定 billing 版本
+```
+
+脚本做的事：下载 `com.android.billingclient:billing:7.1.1` 的 AAR → 取出 `classes.jar` → `javac` 编译 `BillingBridge` → 用 build-tools 的 `d8 --min-api 21` 把两者一起转成 `classes.dex` → 打包成 zip → 用 `dexdump` 校验类确实在里面。
+
+### 为什么监听器写在 Java 里
+
+BillingClient 在自己的执行线程（`PlayBillingLibr`）上回调监听器。如果监听器是 Frida 的 `Java.registerClass` 代理，从那个线程进入代理就会让整个进程 SIGSEGV：
+
+```
+#00 pc <unknown>                                  ← 跳进了未映射地址
+#01 art_quick_generic_jni_trampoline+148
+#03 com.android.billingclient.api.zzba.zzc+42     ← invokeinterface onBillingSetupFinished
+```
+
+同样的代理从 JS 里调、或者从普通后台线程调都正常，只有 BillingClient 那条线程会崩。所以监听器改成真正的 Java 类（`BillingBridge`），Frida 只负责加载 dex、拿 Activity、调用 `BillingBridge.run(...)`。所有输出仍然打到 logcat tag `AutoTrial`，`auto-trial.sh` 的解析逻辑不用改。
+
+**版本必须是 7.x，不能用 8.0.0+**：`BillingBridge` 调用的是无参 `BillingClient.Builder.enablePendingPurchases()`，该重载在 8.0.0 里被移除（改成必须传 `PendingPurchasesParams`），装 8.x 会编译失败。
+
+依赖：Android SDK 的 `build-tools`（`d8` / `dexdump`）+ `platforms`（`android.jar`）、JDK 17+、`curl`、`unzip`、`zip`。
 
 ## 用法
 
@@ -116,7 +168,9 @@ App 界面"升级"按钮走的是不带试用的 ID（`g1.2tb.ai` 等）。
 ## 文件说明
 
 - `auto-trial.sh` — Shell 启动器，自动检测设备、管理 frida-server、注入脚本、监控结果
-- `frida-auto-trial.js` — Frida 注入脚本，通过 DexClassLoader 加载 BillingClient 查询和激活试用
+- `frida-auto-trial.js` — Frida 注入脚本：找 Activity、加载 module.apk、调用 `BillingBridge.run(...)`
+- `module-src/com/frida/module/BillingBridge.java` — 实际流程（连接 / 查询 / 选试用 / 拉起支付弹窗）
+- `build-module-apk.sh` — 从 Google Maven 拉 billing AAR + 编译 BillingBridge，生成 `module.apk`
 
 
 

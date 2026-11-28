@@ -203,15 +203,19 @@ run_frida() {
     # Clear logcat BEFORE injection so we don't lose early output
     "$ADB" -s "$DEVICE" logcat -c 2>/dev/null || true
 
-    # Run frida in background (stdin from /dev/null to prevent REPL blocking)
-    frida -H "127.0.0.1:$FRIDA_LOCAL_PORT" -p "$pid" -l "$tmp_script" \
-        </dev/null >/dev/null 2>&1 &
+    # frida's REPL exits on stdin EOF, and detaching that early kills the run:
+    # BillingClient's async callbacks then never arrive and the poll below sees
+    # nothing but AUTO_TRIAL_START. Feed it a stdin that stays open for the
+    # whole poll window instead of /dev/null.
+    local max_wait=60
+    local frida_log="/tmp/.frida-run-$$.log"
+    { sleep $((max_wait + 30)); } | frida -H "127.0.0.1:$FRIDA_LOCAL_PORT" -p "$pid" \
+        -l "$tmp_script" -q >"$frida_log" 2>&1 &
     FRIDA_PID=$!
 
     # Poll logcat in a loop instead of streaming pipe (avoids indefinite hang)
     log "Waiting for results..."
     local elapsed=0
-    local max_wait=60
     local got_terminal=false
     local seen_lines=0
 
@@ -222,7 +226,7 @@ run_frida() {
         # Read all AutoTrial messages so far
         local output
         output=$("$ADB" -s "$DEVICE" logcat -d -s "AutoTrial:*" 2>/dev/null \
-            | sed 's/^.*AutoTrial *: *//')
+            | sed 's/^.*AutoTrial: //')
 
         [[ -z "$output" ]] && continue
 
@@ -275,10 +279,16 @@ run_frida() {
     done
 
     if ! $got_terminal; then
-        err "Timed out after ${max_wait}s — check logcat manually: adb logcat -d -s AutoTrial:*"
+        err "Timed out after ${max_wait}s"
+        if [[ -s "$frida_log" ]]; then
+            err "frida said:"
+            sed 's/^/    /' "$frida_log" | tail -15 >&2
+        fi
+        err "Check logcat manually: $ADB -s $DEVICE logcat -d -s AutoTrial:*"
     fi
 
-    rm -f "$tmp_script"
+    kill "$FRIDA_PID" 2>/dev/null || true
+    rm -f "$tmp_script" "$frida_log"
 }
 
 # ===== Cleanup =====
